@@ -364,6 +364,9 @@ fn merge_split_paths(raw: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+/// Result of "compress and delete" when the job was paused or cancelled at the end.
+const SOURCE_KEPT: &str = "Archive created. The original files were not deleted.";
+
 enum OpResult {
     Extract(Result<OperationSummary, String>),
     Create(Result<OperationSummary, String>),
@@ -1090,12 +1093,9 @@ impl RustyRarApp {
             };
             // The source goes away only after the archive is complete.
             let res = match (res, to_delete) {
-                (Ok(sum), Some(paths)) => match Self::delete_sources(&paths, &cancel) {
-                    Ok(()) => Ok(sum),
-                    Err(e) => Err(format!(
-                        "Archive created, but the source was not deleted: {e}"
-                    )),
-                },
+                (Ok(sum), Some(paths)) => {
+                    Self::delete_sources(&paths, &cancel, lang).map(|()| sum)
+                }
                 (other, _) => other,
             };
             let mut s = shared.lock().unwrap();
@@ -1126,17 +1126,23 @@ impl RustyRarApp {
     }
 
     /// Removes the source files and folders of a finished "compress and delete" job.
-    /// Nothing is removed while the job is paused, or after it is cancelled.
-    fn delete_sources(inputs: &[PathBuf], cancel: &CancelToken) -> Result<(), String> {
+    /// A job that is paused or cancelled by then keeps them all. It does not wait for Resume,
+    /// because the files could change meanwhile and the archive would not have the changes.
+    fn delete_sources(inputs: &[PathBuf], cancel: &CancelToken, lang: Language) -> Result<(), String> {
+        if cancel.is_paused() || cancel.is_cancelled() {
+            return Err(i18n::tr(lang, SOURCE_KEPT).to_owned());
+        }
         for p in inputs {
-            cancel.check().map_err(|e| e.to_string())?;
             let res = if p.is_dir() {
                 std::fs::remove_dir_all(p)
             } else {
                 std::fs::remove_file(p)
             };
             if let Err(e) = res {
-                return Err(format!("{}: {e}", p.display()));
+                return Err(format!(
+                    "Archive created, but the source was not deleted: {}: {e}",
+                    p.display()
+                ));
             }
         }
         Ok(())
@@ -1215,7 +1221,12 @@ impl RustyRarApp {
                 OpResult::Extract(Err(_)) | OpResult::Create(Err(_)) | OpResult::Test(Err(_))
                     if self.cancel.is_cancelled() =>
                 {
-                    let msg = i18n::tr(self.language, "Operation cancelled").to_owned();
+                    // A cancel can arrive when the archive is already complete.
+                    let kept = i18n::tr(self.language, SOURCE_KEPT);
+                    let msg = match res {
+                        OpResult::Create(Err(e)) if e == kept => e,
+                        _ => i18n::tr(self.language, "Operation cancelled").to_owned(),
+                    };
                     self.shared.lock().unwrap().status = msg.clone();
                     self.toast = Some(msg);
                     self.last_error = None;
@@ -1248,7 +1259,7 @@ impl RustyRarApp {
                             &fmt_bytes(sum.bytes_processed),
                         ],
                     ));
-                    self.show_create = false;
+                    self.close_create();
                     self.open_archive(sum.output_path);
                 }
                 OpResult::Create(Err(e)) => self.last_error = Some(e),
@@ -1967,9 +1978,6 @@ impl RustyRarApp {
         }
         if self.show_create {
             self.create_dialog(ctx, &p, busy);
-        } else {
-            // The dialog keeps the password, so it must open hidden again.
-            self.create_show_password = false;
         }
         if self.show_settings {
             self.settings_dialog(ctx, &p);
@@ -2310,7 +2318,9 @@ impl RustyRarApp {
                 create |= mica::button(ui, p, title, None, Kind::Primary, ready, 140.0).clicked();
             });
         });
-        self.show_create = open && !cancel;
+        if !open || cancel {
+            self.close_create();
+        }
         if create {
             self.ask_output_and_create();
         }
@@ -2375,6 +2385,12 @@ impl RustyRarApp {
         }
     }
 
+    /// The dialog keeps the password, so it must open hidden the next time.
+    fn close_create(&mut self) {
+        self.show_create = false;
+        self.create_show_password = false;
+    }
+
     fn ask_output_and_create(&mut self) {
         let ext = self.create_format.extension();
         let stem = self
@@ -2388,7 +2404,7 @@ impl RustyRarApp {
             let pw = (!self.create_password.is_empty()).then(|| self.create_password.clone());
             let inputs = self.create_inputs.clone();
             // The main window shows the progress.
-            self.show_create = false;
+            self.close_create();
             self.start_create_direct(inputs, out, self.create_format, self.create_level, pw, false);
         }
     }
@@ -3052,28 +3068,18 @@ mod dir_view_tests {
     fn paused_or_cancelled_job_keeps_the_source() {
         let file = std::env::temp_dir().join(format!("rustyrar-keep-{}.txt", std::process::id()));
         std::fs::write(&file, "data").unwrap();
-        let start = |cancel: &CancelToken| {
-            let (paths, cancel) = (vec![file.clone()], cancel.clone());
-            std::thread::spawn(move || RustyRarApp::delete_sources(&paths, &cancel))
+        let delete = |cancel: &CancelToken| {
+            RustyRarApp::delete_sources(std::slice::from_ref(&file), cancel, Language::En)
         };
-        let wait = || std::thread::sleep(std::time::Duration::from_millis(150));
 
         let cancel = CancelToken::new();
         cancel.set_paused(true);
-        let job = start(&cancel);
-        wait();
-        assert!(file.exists());
+        assert_eq!(delete(&cancel), Err(SOURCE_KEPT.to_owned()));
         cancel.cancel();
-        assert!(job.join().unwrap().is_err());
+        assert_eq!(delete(&cancel), Err(SOURCE_KEPT.to_owned()));
         assert!(file.exists());
 
-        let cancel = CancelToken::new();
-        cancel.set_paused(true);
-        let job = start(&cancel);
-        wait();
-        assert!(file.exists());
-        cancel.set_paused(false);
-        assert!(job.join().unwrap().is_ok());
+        assert_eq!(delete(&CancelToken::new()), Ok(()));
         assert!(!file.exists());
     }
 }
