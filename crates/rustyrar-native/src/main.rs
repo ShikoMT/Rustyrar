@@ -364,8 +364,9 @@ fn merge_split_paths(raw: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-/// Result of "compress and delete" when the job was paused or cancelled at the end.
+/// Result of "compress and delete" when the job was cancelled at the end.
 const SOURCE_KEPT: &str = "Archive created. The original files were not deleted.";
+const DELETE_FAILED: &str = "Archive created, but the source was not deleted";
 
 enum OpResult {
     Extract(Result<OperationSummary, String>),
@@ -1126,10 +1127,9 @@ impl RustyRarApp {
     }
 
     /// Removes the source files and folders of a finished "compress and delete" job.
-    /// A job that is paused or cancelled by then keeps them all. It does not wait for Resume,
-    /// because the files could change meanwhile and the archive would not have the changes.
+    /// A job that is cancelled by then keeps them all.
     fn delete_sources(inputs: &[PathBuf], cancel: &CancelToken, lang: Language) -> Result<(), String> {
-        if cancel.is_paused() || cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(i18n::tr(lang, SOURCE_KEPT).to_owned());
         }
         for p in inputs {
@@ -1140,7 +1140,7 @@ impl RustyRarApp {
             };
             if let Err(e) = res {
                 return Err(format!(
-                    "Archive created, but the source was not deleted: {}: {e}",
+                    "{DELETE_FAILED}: {}: {e}",
                     p.display()
                 ));
             }
@@ -1224,7 +1224,7 @@ impl RustyRarApp {
                     // A cancel can arrive when the archive is already complete.
                     let kept = i18n::tr(self.language, SOURCE_KEPT);
                     let msg = match res {
-                        OpResult::Create(Err(e)) if e == kept => e,
+                        OpResult::Create(Err(e)) if e == kept || e.starts_with(DELETE_FAILED) => e,
                         _ => i18n::tr(self.language, "Operation cancelled").to_owned(),
                     };
                     self.shared.lock().unwrap().status = msg.clone();
@@ -1311,7 +1311,7 @@ impl RustyRarApp {
         let lang = self.language;
         let asking = self.password_prompt.is_some();
         let cancelled = self.cancel.is_cancelled();
-        let failed = had_error && !asking && !cancelled;
+        let failed = had_error && !asking && (!cancelled || status.starts_with(DELETE_FAILED));
         let paused = busy && self.cancel.is_paused();
 
         // Close by itself after a success. On an error or a cancel the window stays open,
@@ -1346,9 +1346,12 @@ impl RustyRarApp {
             LaunchMode::QuickTest { archive } => (archive, None, "RustyRAR — Testing"),
             LaunchMode::Normal(_) | LaunchMode::AddToArchive { .. } => return,
         };
-        // Rar.exe writes .rar archives on its own and cannot be paused from here.
-        let can_pause = !matches!(&self.mode, LaunchMode::QuickCreate { output, .. }
-            if rustyrar_core::detect_by_extension(output).is_ok_and(|f| f == ArchiveFormat::Rar));
+        // Rar.exe writes .rar archives on its own and cannot be paused from here. A job that deletes
+        // the source cannot be paused either: a file changed during the pause would be deleted
+        // without its changes being in the archive.
+        let can_pause = !matches!(&self.mode, LaunchMode::QuickCreate { output, delete_source, .. }
+            if *delete_source
+                || rustyrar_core::detect_by_extension(output).is_ok_and(|f| f == ArchiveFormat::Rar));
         let archive_name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let frac = if done && !had_error { 1.0 } else { (pct / 100.0).clamp(0.0, 1.0) };
         let heading = i18n::tr(lang, if asking { "Password required" } else { heading });
@@ -3065,7 +3068,7 @@ mod dir_view_tests {
     }
 
     #[test]
-    fn paused_or_cancelled_job_keeps_the_source() {
+    fn cancelled_job_keeps_the_source() {
         let file = std::env::temp_dir().join(format!("rustyrar-keep-{}.txt", std::process::id()));
         std::fs::write(&file, "data").unwrap();
         let delete = |cancel: &CancelToken| {
@@ -3073,13 +3076,13 @@ mod dir_view_tests {
         };
 
         let cancel = CancelToken::new();
-        cancel.set_paused(true);
-        assert_eq!(delete(&cancel), Err(SOURCE_KEPT.to_owned()));
         cancel.cancel();
         assert_eq!(delete(&cancel), Err(SOURCE_KEPT.to_owned()));
         assert!(file.exists());
 
         assert_eq!(delete(&CancelToken::new()), Ok(()));
         assert!(!file.exists());
+        // It is gone now, so the real error is reported.
+        assert!(delete(&CancelToken::new()).unwrap_err().starts_with(DELETE_FAILED));
     }
 }
