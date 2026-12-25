@@ -135,7 +135,8 @@ impl Backdrop {
 
     /// Gives a dialog the same look and keeps it above this window.
     /// egui does not expose the handle of its child windows, so it is found by title.
-    fn adopt(self, ctx: &egui::Context, id: &str, title: &str, dark: bool) {
+    /// Returns the backdrop of the dialog, which can fail even when this window has one.
+    fn adopt(self, ctx: &egui::Context, id: &str, title: &str, dark: bool) -> Self {
         #[link(name = "user32")]
         unsafe extern "system" {
             fn FindWindowExW(parent: isize, after: isize, class: *const u16, title: *const u16) -> isize;
@@ -157,7 +158,7 @@ impl Backdrop {
             // SAFETY: `wide` ends in zero and outlives the call; the rest are plain values.
             hwnd = unsafe { FindWindowExW(0, hwnd, std::ptr::null(), wide.as_ptr()) };
             if hwnd == 0 {
-                return;
+                return Self { hwnd, active: false };
             }
             let mut process = 0;
             // SAFETY: `process` is a valid u32 to write to.
@@ -169,15 +170,21 @@ impl Backdrop {
         // winit resets the dark attribute when the system theme changes, so that is part of the key.
         let state = (hwnd, dark, ctx.system_theme());
         let id = Id::new(("mica", id));
-        if ctx.data(|d| d.get_temp(id)) != Some(state) {
-            ctx.data_mut(|d| d.insert_temp(id, state));
-            // SAFETY: both windows belong to this process.
-            unsafe { SetWindowLongPtrW(hwnd, OWNER, self.hwnd) };
-            if !self.active {
-                Self { hwnd, active: false }.set_dark(dark);
-                return;
-            }
-            Self::apply(hwnd, dark);
+        if let Some((known, active)) = ctx.data(|d| d.get_temp::<((isize, bool, Option<egui::Theme>), bool)>(id))
+            && known == state
+        {
+            return Self { hwnd, active };
+        }
+        // SAFETY: both windows belong to this process.
+        unsafe { SetWindowLongPtrW(hwnd, OWNER, self.hwnd) };
+        let child = if self.active {
+            Self::apply(hwnd, dark)
+        } else {
+            let child = Self { hwnd, active: false };
+            child.set_dark(dark);
+            child
+        };
+        if child.active {
             // SAFETY: the window belongs to this process and the margins outlive the call.
             unsafe {
                 // Without the extended frame Windows paints black instead of Mica. With it, Windows
@@ -187,6 +194,8 @@ impl Backdrop {
                 DwmExtendFrameIntoClientArea(hwnd, &[-1; 4]);
             }
         }
+        ctx.data_mut(|d| d.insert_temp(id, (state, child.active)));
+        child
     }
 
     pub fn set_dark(&self, dark: bool) {
@@ -218,7 +227,9 @@ impl Backdrop {
 
     pub fn set_dark(&self, _dark: bool) {}
 
-    fn adopt(self, _ctx: &egui::Context, _id: &str, _title: &str, _dark: bool) {}
+    fn adopt(self, _ctx: &egui::Context, _id: &str, _title: &str, _dark: bool) -> Self {
+        self
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -632,10 +643,11 @@ pub fn dialog(
         // Escape closes an open list first, and only then the dialog.
         let list_open = ctx.memory(|m| m.any_popup_open());
         let style = ctx.style();
-        owner.adopt(ctx, id, title, style.visuals.dark_mode);
+        let backdrop = owner.adopt(ctx, id, title, style.visuals.dark_mode);
+        let fill = if backdrop.active { style.visuals.panel_fill } else { p.base };
         let top = if CUSTOM_FRAME { 44.0 } else { 20.0 };
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(style.visuals.panel_fill).inner_margin(egui::Margin {
+            .frame(egui::Frame::none().fill(fill).inner_margin(egui::Margin {
                 left: 20.0,
                 right: 20.0,
                 top,
@@ -657,7 +669,7 @@ pub fn dialog(
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
             });
-        outline(ctx, p, owner);
+        outline(ctx, p, backdrop);
         let escape = !list_open && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if escape || ctx.input(|i| i.viewport().close_requested()) {
             open = false;

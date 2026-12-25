@@ -1333,6 +1333,9 @@ impl RustyRarApp {
             LaunchMode::QuickTest { archive } => (archive, None, "RustyRAR — Testing"),
             LaunchMode::Normal(_) | LaunchMode::AddToArchive { .. } => return,
         };
+        // Rar.exe writes .rar archives on its own and cannot be paused from here.
+        let can_pause = !matches!(&self.mode, LaunchMode::QuickCreate { output, .. }
+            if rustyrar_core::detect_by_extension(output).is_ok_and(|f| f == ArchiveFormat::Rar));
         let archive_name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let frac = if done && !had_error { 1.0 } else { (pct / 100.0).clamp(0.0, 1.0) };
         let heading = i18n::tr(lang, if asking { "Password required" } else { heading });
@@ -1392,7 +1395,7 @@ impl RustyRarApp {
                         self.cancel.cancel();
                     }
                     let label = i18n::tr(lang, if paused { "Resume" } else { "Pause" });
-                    if mica::button(&mut ui, &p, label, None, Kind::Primary, true, W).clicked() {
+                    if mica::button(&mut ui, &p, label, None, Kind::Primary, can_pause, W).clicked() {
                         self.cancel.set_paused(!paused);
                     }
                 } else {
