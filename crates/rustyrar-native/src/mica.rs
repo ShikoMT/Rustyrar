@@ -382,6 +382,7 @@ pub fn named_button(
         (true, Kind::Primary) => ON_ACCENT,
         (true, _) => p.text,
     };
+    let line_font = font.clone();
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
     let gap = if glyph.is_some() && !label.is_empty() { 8.0 } else { 0.0 };
     let glyph_w = if glyph.is_some() { 16.0 } else { 0.0 };
@@ -407,13 +408,15 @@ pub fn named_button(
     } else {
         Stroke::NONE
     };
+    let top = text_top(ui, &line_font, rect.center().y);
     let painter = ui.painter();
     painter.rect(rect.shrink(0.5), Rounding::same(6.0), fill, border);
-    let left = rect.center().x - content / 2.0;
+    // An icon has a little empty space at its left, so the pair needs to start a bit earlier.
+    let left = rect.center().x - content / 2.0 - if glyph_w > 0.0 && gap > 0.0 { 1.0 } else { 0.0 };
     if let Some(g) = glyph {
         icon(painter, pos2(left + 8.0, rect.center().y), 16.0, g, color);
     }
-    let text_pos = pos2(left + glyph_w + gap, rect.center().y - galley.size().y / 2.0);
+    let text_pos = pos2(left + glyph_w + gap, top);
     painter.galley(text_pos, galley, color);
     resp
 }
@@ -555,12 +558,32 @@ pub fn resize_edges(ctx: &egui::Context) {
     }
 }
 
+/// Top of a line of text whose capital letters are centred on `center`. A line also has room for
+/// tails such as the one of "g", so text centred by its line looks too low. The result is a whole
+/// pixel, because egui rounds the letters and the line apart and could add up to a pixel.
+fn text_top(ui: &Ui, font: &FontId, center: f32) -> f32 {
+    let scale = ui.ctx().pixels_per_point();
+    let line = ui.painter().layout_no_wrap("H".to_owned(), font.clone(), Color32::WHITE);
+    let middle = match line.rows.first().and_then(|row| row.glyphs.first()) {
+        Some(h) => {
+            ((h.pos.y + h.uv_rect.offset.y) * scale).round() + h.uv_rect.size.y * scale / 2.0
+        }
+        None => line.size().y * scale / 2.0,
+    };
+    // With half a pixel left over, the text goes up.
+    (center * scale - middle - 0.5).ceil() / scale
+}
+
 /// Single line of text, cut with an ellipsis if it does not fit. Returns the width used.
 pub fn text_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32, align: Align2) -> f32 {
+    let line_font = font.clone();
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
     let galley = ui.painter().layout_job(job);
-    let pos = align.align_size_within_rect(galley.size(), rect).min;
+    let mut pos = align.align_size_within_rect(galley.size(), rect).min;
+    if align.y() == egui::Align::Center {
+        pos.y = text_top(ui, &line_font, rect.center().y);
+    }
     let used = galley.size().x;
     ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(pos, galley, color);
     used

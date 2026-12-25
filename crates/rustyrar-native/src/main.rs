@@ -73,6 +73,11 @@ enum Action {
     ClearView,
 }
 
+/// Segoe UI keeps room under the letters, so centred text looks low. This moves every glyph up by
+/// a part of the font size, and the text of all controls sits in the middle.
+#[cfg(windows)]
+const TEXT_LIFT: f32 = -0.064;
+
 fn setup_fonts(ctx: &egui::Context, lang: Language) {
     use egui::FontFamily;
     let mut fonts = system_fonts(lang);
@@ -81,9 +86,9 @@ fn setup_fonts(ctx: &egui::Context, lang: Language) {
     let mut semi = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     #[cfg(windows)]
     if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\seguisb.ttf") {
-        fonts
-            .font_data
-            .insert("segoe_semi".into(), egui::FontData::from_owned(bytes));
+        let mut font = egui::FontData::from_owned(bytes);
+        font.tweak.y_offset_factor = TEXT_LIFT;
+        fonts.font_data.insert("segoe_semi".into(), font);
         semi.insert(0, "segoe_semi".into());
     }
     fonts.families.insert(FontFamily::Name("semi".into()), semi);
@@ -95,9 +100,9 @@ fn system_fonts(lang: Language) -> egui::FontDefinitions {
     use egui::{FontData, FontDefinitions, FontFamily};
     let mut fonts = FontDefinitions::default();
     if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
-        fonts
-            .font_data
-            .insert("segoe".into(), FontData::from_owned(bytes));
+        let mut font = FontData::from_owned(bytes);
+        font.tweak.y_offset_factor = TEXT_LIFT;
+        fonts.font_data.insert("segoe".into(), font);
         fonts
             .families
             .entry(FontFamily::Proportional)
@@ -144,9 +149,10 @@ fn system_fonts(lang: Language) -> egui::FontDefinitions {
                 .unwrap_or("cjk")
                 .to_owned();
             let mut font = FontData::from_owned(bytes);
+            font.tweak.y_offset_factor = TEXT_LIFT;
             if name == "YuGothM.ttc" {
                 // Yu Gothic sits higher than Segoe UI, so mixed text would not line up.
-                font.tweak.y_offset_factor = 0.28;
+                font.tweak.y_offset_factor += 0.28;
             }
             fonts.font_data.insert(name.clone().into(), font);
             fonts
@@ -1419,7 +1425,7 @@ impl RustyRarApp {
                 }
                 let mut right = head.right();
                 if !asking && !failed {
-                    let unit = Rect::from_min_max(pos2(right - 20.0, head.top()), head.max - vec2(0.0, 5.0));
+                    let unit = Rect::from_min_max(pos2(right - 20.0, head.top()), head.max - vec2(0.0, 6.0));
                     mica::text_in(ui, unit, "%", mica::semibold(18.0), p.sub, Align2::RIGHT_BOTTOM);
                     let number =
                         Rect::from_min_max(pos2(right - 100.0, head.top()), pos2(right - 21.0, head.bottom()));
