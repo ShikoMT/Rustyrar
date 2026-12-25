@@ -1090,7 +1090,7 @@ impl RustyRarApp {
             };
             // The source goes away only after the archive is complete.
             let res = match (res, to_delete) {
-                (Ok(sum), Some(paths)) => match Self::delete_sources(&paths) {
+                (Ok(sum), Some(paths)) => match Self::delete_sources(&paths, &cancel) {
                     Ok(()) => Ok(sum),
                     Err(e) => Err(format!(
                         "Archive created, but the source was not deleted: {e}"
@@ -1126,8 +1126,10 @@ impl RustyRarApp {
     }
 
     /// Removes the source files and folders of a finished "compress and delete" job.
-    fn delete_sources(inputs: &[PathBuf]) -> Result<(), String> {
+    /// Nothing is removed while the job is paused, or after it is cancelled.
+    fn delete_sources(inputs: &[PathBuf], cancel: &CancelToken) -> Result<(), String> {
         for p in inputs {
+            cancel.check().map_err(|e| e.to_string())?;
             let res = if p.is_dir() {
                 std::fs::remove_dir_all(p)
             } else {
@@ -1965,6 +1967,9 @@ impl RustyRarApp {
         }
         if self.show_create {
             self.create_dialog(ctx, &p, busy);
+        } else {
+            // The dialog keeps the password, so it must open hidden again.
+            self.create_show_password = false;
         }
         if self.show_settings {
             self.settings_dialog(ctx, &p);
@@ -3041,5 +3046,34 @@ mod dir_view_tests {
         let rows = build_dir_view(&entries, "TryLook.app", "icon");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].display_name, "TryLook.app/Contents/Resources/icon.icns");
+    }
+
+    #[test]
+    fn paused_or_cancelled_job_keeps_the_source() {
+        let file = std::env::temp_dir().join(format!("rustyrar-keep-{}.txt", std::process::id()));
+        std::fs::write(&file, "data").unwrap();
+        let start = |cancel: &CancelToken| {
+            let (paths, cancel) = (vec![file.clone()], cancel.clone());
+            std::thread::spawn(move || RustyRarApp::delete_sources(&paths, &cancel))
+        };
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(150));
+
+        let cancel = CancelToken::new();
+        cancel.set_paused(true);
+        let job = start(&cancel);
+        wait();
+        assert!(file.exists());
+        cancel.cancel();
+        assert!(job.join().unwrap().is_err());
+        assert!(file.exists());
+
+        let cancel = CancelToken::new();
+        cancel.set_paused(true);
+        let job = start(&cancel);
+        wait();
+        assert!(file.exists());
+        cancel.set_paused(false);
+        assert!(job.join().unwrap().is_ok());
+        assert!(!file.exists());
     }
 }
